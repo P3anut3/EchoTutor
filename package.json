@@ -1,0 +1,16 @@
+{
+  "name": "echo-tutor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Personal AI English Speaking Tutor PWA with OpenAI & DeepSeek support",
+  "scripts": {
+    "install:all": "npm --prefix server install && npm --prefix client install",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "build:client": "npm --prefix client run build",
+    "build:server": "npm --prefix server run build",
+    "build": "npm run build:client && npm run build:server",
+    "start": "npm --prefix server run start",
+    "test:server": "npm --prefix server run test"
+  }
+}

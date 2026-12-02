@@ -1,0 +1,18 @@
+{
+  "name": "EchoTutor 英语口语私教",
+  "short_name": "EchoTutor",
+  "description": "沉浸式全英文口语对话私教，自动记录中文卡壳并生成每轮复盘分析报告",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F8F7F4",
+  "theme_color": "#4338CA",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

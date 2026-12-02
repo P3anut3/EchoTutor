@@ -1,0 +1,5 @@
+# 将下方域名替换为你的实际域名，Caddy 会自动申请并续期 Let's Encrypt HTTPS 证书
+# （手机浏览器调用麦克风录音必须使用 HTTPS）
+tutor.yourdomain.com {
+    reverse_proxy 127.0.0.1:3000
+}

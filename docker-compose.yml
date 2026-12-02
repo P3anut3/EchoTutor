@@ -1,0 +1,20 @@
+services:
+  echotutor:
+    build: .
+    container_name: echotutor
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: "3000"
+      DATA_DIR: "/app/data"
+      # 建议改为自己的 32 位随机字符串（如 openssl rand -hex 32）
+      APP_SECRET: "${APP_SECRET:-}"
+      # 创建好自己的个人账号后，可改为 false 关闭公开注册
+      ALLOW_REGISTRATION: "${ALLOW_REGISTRATION:-true}"
+      # 国内服务器下载本地 Whisper 模型建议启用镜像加速
+      HF_ENDPOINT: "${HF_ENDPOINT:-https://hf-mirror.com}"
+      WHISPER_MODEL: "${WHISPER_MODEL:-onnx-community/whisper-base}"
+    volumes:
+      # 持久化数据库、录音音频、加密配置与本地 Whisper 模型缓存
+      - ./data:/app/data
