@@ -54,7 +54,9 @@ interface SessionSummaryRow {
   ended_at: string | null;
   updated_at: string;
   message_count: number;
+  user_turn_count: number;
   chinese_count: number;
+  last_message: string | null;
   report_json: string | null;
 }
 
@@ -105,7 +107,9 @@ sessionsRouter.get('/', (req: AuthedRequest, res) => {
     .prepare(
       `SELECT s.*,
         (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count,
+        (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id AND m.role = 'user') AS user_turn_count,
         (SELECT COUNT(*) FROM chinese_notes n WHERE n.session_id = s.id) AS chinese_count,
+        (SELECT m.content FROM messages m WHERE m.session_id = s.id ORDER BY m.created_at DESC LIMIT 1) AS last_message,
         r.report_json
        FROM sessions s
        LEFT JOIN session_reports r ON r.session_id = s.id
@@ -128,7 +132,10 @@ sessionsRouter.get('/', (req: AuthedRequest, res) => {
       endedAt: r.ended_at,
       updatedAt: r.updated_at,
       messageCount: Number(r.message_count || 0),
+      userTurnCount: Number(r.user_turn_count || 0),
       chineseCount: Number(r.chinese_count || 0),
+      lastMessagePreview: r.last_message ? String(r.last_message).slice(0, 90) : '',
+      hasReport: Boolean(r.report_json),
       overallScore: report?.overall_score ?? null,
       reportSummary: report?.summary ?? null,
     };
@@ -181,6 +188,7 @@ sessionsRouter.post('/', async (req: AuthedRequest, res) => {
     const settings = resolveUserSettings(userId);
     const scenarioId = String(req.body?.scenarioId || 'daily-free-talk');
     const customTopic = String(req.body?.customTopic || '').trim();
+    const customTitle = String(req.body?.title || '').trim().slice(0, 48);
     const englishLevel = ['beginner', 'intermediate', 'advanced'].includes(req.body?.englishLevel)
       ? (req.body.englishLevel as 'beginner' | 'intermediate' | 'advanced')
       : settings.row.english_level;
@@ -188,7 +196,18 @@ sessionsRouter.post('/', async (req: AuthedRequest, res) => {
     const preset = getScenarioById(scenarioId) || SCENARIOS[0];
     const isCustom = scenarioId === 'custom' && customTopic.length > 0;
 
-    const title = isCustom ? `自定义：${customTopic.slice(0, 28)}` : preset.name;
+    let baseTitle = customTitle || (isCustom ? `自定义：${customTopic.slice(0, 28)}` : preset.name);
+    if (!customTitle) {
+      // Distinguish concurrent sessions with the same scenario automatically (e.g. 日常自由聊 #2)
+      const sameTitleCountRow = db
+        .prepare('SELECT COUNT(*) AS cnt FROM sessions WHERE user_id = ? AND (title = ? OR title LIKE ?)')
+        .get(userId, baseTitle, `${baseTitle} #%`) as unknown as { cnt: number };
+      const existingCnt = Number(sameTitleCountRow?.cnt || 0);
+      if (existingCnt > 0) {
+        baseTitle = `${baseTitle} #${existingCnt + 1}`;
+      }
+    }
+    const title = baseTitle;
     const scenarioPrompt = isCustom
       ? `Have a natural, engaging spoken English conversation focused on this custom topic chosen by the student: "${customTopic}".`
       : preset.prompt;
@@ -343,6 +362,7 @@ sessionsRouter.get('/:id', (req: AuthedRequest, res) => {
       ? {
           ...safeJson<Record<string, unknown>>(reportRow.report_json as string, {}),
           _meta: {
+            sessionId,
             providerUsed: reportRow.provider_used,
             modelUsed: reportRow.model_used,
             createdAt: reportRow.created_at,
@@ -351,6 +371,29 @@ sessionsRouter.get('/:id', (req: AuthedRequest, res) => {
       : null,
     chineseNotes: notes.map(formatChineseNote),
   });
+});
+
+sessionsRouter.patch('/:id', (req: AuthedRequest, res) => {
+  const userId = req.user!.id;
+  const sessionId = req.params.id;
+  const title = String(req.body?.title || '').trim().slice(0, 48);
+
+  if (!title) {
+    res.status(400).json({ error: '会话标题不能为空' });
+    return;
+  }
+
+  const now = nowIso();
+  const result = db
+    .prepare('UPDATE sessions SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?')
+    .run(title, now, sessionId, userId);
+
+  if (result.changes === 0) {
+    res.status(404).json({ error: '未找到该对话' });
+    return;
+  }
+
+  res.json({ ok: true, id: sessionId, title, updatedAt: now });
 });
 
 sessionsRouter.post('/:id/messages', upload.single('audio'), async (req: AuthedRequest, res) => {
@@ -561,6 +604,20 @@ sessionsRouter.post('/:id/end', async (req: AuthedRequest, res) => {
 
   if (!sessionRow) {
     res.status(404).json({ error: '未找到该对话' });
+    return;
+  }
+
+  if (sessionRow.status === 'completed') {
+    const existingReport = db
+      .prepare('SELECT report_json FROM session_reports WHERE session_id = ? AND user_id = ?')
+      .get(sessionId, userId) as unknown as { report_json: string } | undefined;
+    res.json({
+      sessionId,
+      status: 'completed',
+      endedAt: sessionRow.ended_at,
+      report: existingReport ? safeJson(existingReport.report_json, null) : null,
+      reportError: null,
+    });
     return;
   }
 

@@ -82,7 +82,10 @@ export interface SessionInfo {
   endedAt: string | null;
   updatedAt: string;
   messageCount?: number;
+  userTurnCount?: number;
   chineseCount?: number;
+  lastMessagePreview?: string;
+  hasReport?: boolean;
   overallScore?: number | null;
   reportSummary?: string | null;
 }
@@ -165,6 +168,7 @@ export interface SessionReport {
   }>;
   next_practice_focus: string;
   _meta?: {
+    sessionId?: string;
     providerUsed: string;
     modelUsed: string;
     createdAt: string;

@@ -10,7 +10,7 @@ interface Props {
   user: User;
   activeProviderLabel: string;
   pendingNotesCount: number;
-  hasActiveSession: boolean;
+  activeSessionsCount: number;
   onLogout: () => void;
   children: React.ReactNode;
 }
@@ -21,18 +21,25 @@ export const Layout: React.FC<Props> = ({
   user,
   activeProviderLabel,
   pendingNotesCount,
-  hasActiveSession,
+  activeSessionsCount,
   onLogout,
   children,
 }) => {
-  const navItems: Array<{ id: NavTab; label: string; icon: React.ReactNode; badge?: number; dot?: boolean }> = [
-    { id: 'practice', label: '口语练习', icon: <Mic className="h-5 w-5" />, dot: hasActiveSession },
-    { id: 'history', label: '历史报告', icon: <Clock className="h-5 w-5" /> },
+  const navItems: Array<{ id: NavTab; label: string; icon: React.ReactNode; badge?: number; badgeColor?: 'emerald' | 'amber' }> = [
+    {
+      id: 'practice',
+      label: '口语练习',
+      icon: <Mic className="h-5 w-5" />,
+      badge: activeSessionsCount > 0 ? activeSessionsCount : undefined,
+      badgeColor: 'emerald',
+    },
+    { id: 'history', label: '会话与报告', icon: <Clock className="h-5 w-5" /> },
     {
       id: 'notebook',
       label: '中文复盘本',
       icon: <BookMarked className="h-5 w-5" />,
       badge: pendingNotesCount > 0 ? pendingNotesCount : undefined,
+      badgeColor: 'amber',
     },
     { id: 'settings', label: 'API 设置', icon: <Settings className="h-5 w-5" /> },
   ];
@@ -70,12 +77,15 @@ export const Layout: React.FC<Props> = ({
                   <span>{item.label}</span>
                 </span>
                 {item.badge !== undefined && (
-                  <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800">
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
+                      item.badgeColor === 'emerald'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
                     {item.badge}
                   </span>
-                )}
-                {item.dot && !item.badge && (
-                  <span className="h-2 w-2 rounded-full bg-emerald-500" title="有进行中的对话" />
                 )}
               </button>
             );
@@ -122,12 +132,13 @@ export const Layout: React.FC<Props> = ({
               <div className="relative">
                 {item.icon}
                 {item.badge !== undefined && (
-                  <span className="absolute -right-2.5 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-bold text-white">
+                  <span
+                    className={`absolute -right-2.5 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-bold text-white ${
+                      item.badgeColor === 'emerald' ? 'bg-emerald-600' : 'bg-amber-500'
+                    }`}
+                  >
                     {item.badge > 99 ? '99+' : item.badge}
                   </span>
-                )}
-                {item.dot && !item.badge && (
-                  <span className="absolute -right-1 -top-0.5 h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-white" />
                 )}
               </div>
               <span>{item.label}</span>

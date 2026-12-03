@@ -17,7 +17,7 @@ import { SpeakButton } from '../components/SpeakButton';
 
 interface Props {
   settings: UserSettings;
-  onOpenSession: (sessionId: string) => void;
+  onOpenSession: (sessionId: string, sessionStatus?: string) => void;
   onStatsChanged: (pendingCount: number) => void;
 }
 
@@ -296,10 +296,13 @@ export const NotebookPage: React.FC<Props> = ({ settings, onOpenSession, onStats
                     {note.sessionTitle && (
                       <button
                         type="button"
-                        onClick={() => onOpenSession(note.sessionId)}
+                        onClick={() => onOpenSession(note.sessionId, note.sessionStatus)}
                         className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-800 cursor-pointer"
                       >
-                        <span>来自：{note.sessionTitle}</span>
+                        <span>
+                          来自：{note.sessionTitle}
+                          {note.sessionStatus === 'active' ? '（进行中）' : ''}
+                        </span>
                         <ExternalLink className="h-3 w-3" />
                       </button>
                     )}

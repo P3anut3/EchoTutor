@@ -120,11 +120,20 @@ export const api = {
   getActiveSession: () =>
     request<{ session: SessionInfo | null; messages: ChatMessageItem[] }>('/api/sessions/active'),
 
-  createSession: (payload: { scenarioId: string; customTopic?: string; englishLevel?: string }) =>
+  createSession: (payload: { scenarioId: string; customTopic?: string; title?: string; englishLevel?: string }) =>
     request<{ session: SessionInfo; messages: ChatMessageItem[] }>('/api/sessions', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  renameSession: (sessionId: string, title: string) =>
+    request<{ ok: boolean; id: string; title: string; updatedAt: string }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ title }),
+      }
+    ),
 
   getSessionDetail: (id: string) =>
     request<{

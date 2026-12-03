@@ -67,7 +67,7 @@ async function getWhisperPipeline(modelName: string): Promise<(audio: Float32Arr
       const pipe = await transformers.pipeline('automatic-speech-recognition', targetModel, {
         dtype: {
           encoder_model: 'fp32',
-          decoder_model_merged: 'q4',
+          decoder_model_merged: 'q8',
         },
         device: 'cpu',
         progress_callback: (info: { status?: string; progress?: number; file?: string }) => {
@@ -117,7 +117,12 @@ export async function preloadLocalWhisper(modelName?: string): Promise<LocalWhis
   return getLocalWhisperStatus();
 }
 
-async function decodeAudioToFloat32Mono16k(inputPath: string): Promise<{ pcm: Float32Array; durationSec: number }> {
+async function decodeAudioToFloat32Mono16k(inputPath: string): Promise<{
+  pcm: Float32Array;
+  durationSec: number;
+  peak: number;
+  rms: number;
+}> {
   const { stdout } = await execFileAsync(
     config.ffmpegPath,
     [
@@ -143,21 +148,51 @@ async function decodeAudioToFloat32Mono16k(inputPath: string): Promise<{ pcm: Fl
   const buf = stdout as unknown as Buffer;
   const sampleCount = Math.floor(buf.byteLength / 4);
   if (sampleCount < 1600) {
-    throw new Error('录音时间太短，请按住多说几个词再松开');
+    throw new Error('录音时间太短，请多说几个词再结束录音');
   }
   const pcm = new Float32Array(sampleCount);
+  let peak = 0;
+  let sumSq = 0;
   for (let i = 0; i < sampleCount; i++) {
-    pcm[i] = buf.readFloatLE(i * 4);
+    const v = buf.readFloatLE(i * 4);
+    pcm[i] = v;
+    const abs = Math.abs(v);
+    if (abs > peak) peak = abs;
+    sumSq += v * v;
   }
-  return { pcm, durationSec: Number((sampleCount / 16000).toFixed(2)) };
+  const rms = Math.sqrt(sumSq / sampleCount);
+  const durationSec = Number((sampleCount / 16000).toFixed(2));
+
+  console.log(
+    `[STT] Decoded ${path.basename(inputPath)} | duration=${durationSec}s peak=${peak.toFixed(4)} rms=${rms.toFixed(5)}`
+  );
+
+  // Prevent Whisper silence hallucinations (e.g. repeatedly outputting "you" / "Thank you.")
+  if (peak < 0.003 || rms < 0.0003) {
+    throw new Error(
+      '录音几乎全为静音（未检测到麦克风声音）。请在录音按钮下方切换正确的麦克风设备，或检查系统/耳机是否静音。'
+    );
+  }
+
+  // Gentle auto-gain boost for quiet laptop/headset microphones
+  if (peak > 0 && peak < 0.25) {
+    const gain = Math.min(6, 0.7 / peak);
+    for (let i = 0; i < sampleCount; i++) {
+      pcm[i] = Math.max(-1, Math.min(1, pcm[i] * gain));
+    }
+  }
+
+  return { pcm, durationSec, peak, rms };
 }
 
 async function transcribeWithLocalWhisper(filePath: string, modelName: string): Promise<TranscribeResult> {
   const { pcm, durationSec } = await decodeAudioToFloat32Mono16k(filePath);
   const transcriber = await getWhisperPipeline(modelName);
 
-  // Do NOT force English so Chinese / mixed utterances are transcribed instead of garbled
+  // IMPORTANT: @huggingface/transformers defaults omitted `language` to 'en', which silently
+  // translates Chinese speech into English! Using 'zh' preserves BOTH pure English and ZH+EN code-switching.
   const result = (await transcriber(pcm, {
+    language: 'zh',
     task: 'transcribe',
     return_timestamps: true,
     chunk_length_s: 30,
@@ -168,6 +203,7 @@ async function transcribeWithLocalWhisper(filePath: string, modelName: string): 
   };
 
   const text = (result?.text || '').trim();
+  console.log(`[STT] Whisper(${modelName || config.defaultWhisperModel}) -> "${text}"`);
   if (!text) {
     throw new Error('没有听清你说的内容，请靠近麦克风重试');
   }

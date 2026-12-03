@@ -42,13 +42,17 @@ const mockLlmServer = http.createServer(async (req, res) => {
       content =
         'Oh, working overtime sounds really exhausting! How did you unwind once you finally got off work?';
     } else if (sysPrompt.includes('writing a thorough post-session review report')) {
-      // Extract note_id from prompt so report syncs back to chinese_notes
+      // Extract scenario & note_id from prompt so each session gets a uniquely identifiable report
+      const scenarioMatch = lastUser.match(/^Scenario:\s*(.+)$/m);
+      const scenarioName = scenarioMatch?.[1]?.trim() || '日常对话';
       const noteIdMatch = lastUser.match(/"note_id":\s*"([^"]+)"/);
       const noteId = noteIdMatch?.[1];
+      const hasIced = lastUser.includes('去冰半糖');
+      const hasDelay = lastUser.includes('项目延期了');
       content = JSON.stringify({
-        overall_score: 84,
+        overall_score: hasIced ? 91 : hasDelay ? 78 : 84,
         scores: { fluency: 82, vocabulary: 80, grammar: 85, naturalness: 88 },
-        summary: '你敢于开口表达，对话节奏很自然，遇到卡壳也能及时接着聊下去。',
+        summary: `【${scenarioName}】本轮复盘总结：${hasIced ? '点咖啡表达清晰' : hasDelay ? '职场进度沟通到位' : '对话节奏很自然'}。`,
         strengths: ['能够围绕日常话题完整表达情绪', '回复节奏自然，互动感强'],
         pronunciation_note: '基于语音转写结果分析，无明显误识别。',
         pronunciation_issues: [
@@ -75,11 +79,23 @@ const mockLlmServer = http.createServer(async (req, res) => {
           ? [
               {
                 note_id: noteId,
-                chinese_text: '加班太累了',
-                full_utterance: 'Today I am very tired because 加班太累了.',
-                suggested_english: "I'm exhausted today because I had to work overtime.",
-                key_phrases: ['work overtime', 'exhausted', 'wiped out'],
-                explanation: '表达“加班太累”时直接说 work overtime 搭配 exhausted 最自然。',
+                chinese_text: hasIced ? '去冰半糖' : hasDelay ? '项目延期了' : '加班太累了',
+                full_utterance: hasIced
+                  ? 'I want a latte, 去冰半糖 please.'
+                  : hasDelay
+                    ? 'Sorry, our 项目延期了.'
+                    : 'Today I am very tired because 加班太累了.',
+                suggested_english: hasIced
+                  ? 'Could I get a latte with no ice and half sugar, please?'
+                  : hasDelay
+                    ? 'Sorry, our project has been delayed.'
+                    : "I'm exhausted today because I had to work overtime.",
+                key_phrases: hasIced
+                  ? ['no ice', 'half sugar']
+                  : hasDelay
+                    ? ['be delayed', 'behind schedule']
+                    : ['work overtime', 'exhausted', 'wiped out'],
+                explanation: '地道日常表达建议。',
               },
             ]
           : [],
@@ -381,4 +397,130 @@ test('2. End-to-end flow: multi-device sync, DeepSeek/OpenAI settings, Chinese a
   assert.equal(detail.data.session.status, 'completed');
   assert.equal(detail.data.messages.length, 3);
   assert.equal(detail.data.report.overall_score, 84);
+});
+
+test('3. Concurrent multi-session management: parallel active sessions, rename, and strict 1-to-1 report isolation', async () => {
+  const loginRes = await apiJson<{ token: string }>('/api/auth/login', {
+    method: 'POST',
+    body: { username: 'learner1', password: 'password123' },
+  });
+  const token = loginRes.data.token;
+
+  // Start Session A (Work) - keep active!
+  const sA = await apiJson<{ session: { id: string; title: string; status: string } }>('/api/sessions', {
+    method: 'POST',
+    token,
+    body: { scenarioId: 'work-standup', title: '周五站会沟通' },
+  });
+  assert.equal(sA.status, 201);
+  assert.equal(sA.data.session.title, '周五站会沟通');
+
+  // Start Session B (Cafe) WITHOUT ending Session A!
+  const sB = await apiJson<{ session: { id: string; title: string; status: string } }>('/api/sessions', {
+    method: 'POST',
+    token,
+    body: { scenarioId: 'coffee-dining' },
+  });
+  assert.equal(sB.status, 201);
+
+  // Start Session C with SAME scenario as Session B -> auto-numbered title to prevent confusion!
+  const sC = await apiJson<{ session: { id: string; title: string; status: string } }>('/api/sessions', {
+    method: 'POST',
+    token,
+    body: { scenarioId: 'coffee-dining' },
+  });
+  assert.equal(sC.status, 201);
+  assert.ok(sC.data.session.title.includes('#2'), `Expected auto-numbered title, got: ${sC.data.session.title}`);
+
+  // Rename Session B cleanly
+  const renamedB = await apiJson<{ ok: boolean; title: string }>(`/api/sessions/${sB.data.session.id}`, {
+    method: 'PATCH',
+    token,
+    body: { title: '下午点冰美式' },
+  });
+  assert.equal(renamedB.status, 200);
+  assert.equal(renamedB.data.title, '下午点冰美式');
+
+  // Talk in Session A AND Session B concurrently
+  await apiJson(`/api/sessions/${sA.data.session.id}/messages`, {
+    method: 'POST',
+    token,
+    body: { text: 'Sorry, our 项目延期了.' },
+  });
+  await apiJson(`/api/sessions/${sB.data.session.id}/messages`, {
+    method: 'POST',
+    token,
+    body: { text: 'I want a latte, 去冰半糖 please.' },
+  });
+
+  // Verify ALL THREE sessions are simultaneously active in list
+  const listBefore = await apiJson<{
+    sessions: Array<{ id: string; status: string; title: string; lastMessagePreview: string; userTurnCount: number }>;
+  }>('/api/sessions', { token });
+  const activeIds = listBefore.data.sessions.filter((x) => x.status === 'active').map((x) => x.id);
+  assert.ok(activeIds.includes(sA.data.session.id));
+  assert.ok(activeIds.includes(sB.data.session.id));
+  assert.ok(activeIds.includes(sC.data.session.id));
+
+  // End ONLY Session B -> generates B's report while A & C remain untouched and active!
+  const endB = await apiJson<{ status: string; report: { overall_score: number; summary: string } }>(
+    `/api/sessions/${sB.data.session.id}/end`,
+    { method: 'POST', token }
+  );
+  assert.equal(endB.status, 200);
+  assert.equal(endB.data.report.overall_score, 91);
+  assert.ok(endB.data.report.summary.includes('下午点冰美式'));
+  assert.ok(endB.data.report.summary.includes('点咖啡'));
+
+  // Session A MUST still be active, have NO report, and still accept new turns!
+  const detailAStillActive = await apiJson<{
+    session: { status: string };
+    messages: Array<{ content: string }>;
+    report: unknown;
+  }>(`/api/sessions/${sA.data.session.id}`, { token });
+  assert.equal(detailAStillActive.data.session.status, 'active');
+  assert.equal(detailAStillActive.data.report, null);
+  assert.ok(!detailAStillActive.data.messages.some((m) => m.content.includes('去冰半糖')));
+
+  const extraTurnA = await apiJson(`/api/sessions/${sA.data.session.id}/messages`, {
+    method: 'POST',
+    token,
+    body: { text: 'We will finish it by next Monday.' },
+  });
+  assert.equal(extraTurnA.status, 200);
+
+  // Now end Session A -> gets its OWN report without touching Session B's report!
+  const endA = await apiJson<{ status: string; report: { overall_score: number; summary: string } }>(
+    `/api/sessions/${sA.data.session.id}/end`,
+    { method: 'POST', token }
+  );
+  assert.equal(endA.status, 200);
+  assert.equal(endA.data.report.overall_score, 78);
+  assert.ok(endA.data.report.summary.includes('周五站会沟通'));
+  assert.ok(endA.data.report.summary.includes('职场进度'));
+
+  // Re-fetch BOTH Session A and Session B details and confirm strict 1-to-1 isolation!
+  const finalA = await apiJson<{
+    session: { id: string; title: string };
+    messages: Array<{ content: string }>;
+    report: { overall_score: number; summary: string; _meta: { sessionId: string } };
+    chineseNotes: Array<{ fullUtterance: string; suggestedEnglish: string }>;
+  }>(`/api/sessions/${sA.data.session.id}`, { token });
+
+  const finalB = await apiJson<{
+    session: { id: string; title: string };
+    messages: Array<{ content: string }>;
+    report: { overall_score: number; summary: string; _meta: { sessionId: string } };
+    chineseNotes: Array<{ fullUtterance: string; suggestedEnglish: string }>;
+  }>(`/api/sessions/${sB.data.session.id}`, { token });
+
+  assert.equal(finalA.data.report._meta.sessionId, sA.data.session.id);
+  assert.equal(finalA.data.report.overall_score, 78);
+  assert.equal(finalA.data.chineseNotes.length, 1);
+  assert.ok(finalA.data.chineseNotes[0].suggestedEnglish.includes('delayed'));
+
+  assert.equal(finalB.data.report._meta.sessionId, sB.data.session.id);
+  assert.equal(finalB.data.report.overall_score, 91);
+  assert.equal(finalB.data.chineseNotes.length, 1);
+  assert.ok(finalB.data.chineseNotes[0].suggestedEnglish.includes('no ice'));
 });

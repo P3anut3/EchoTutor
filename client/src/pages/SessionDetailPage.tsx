@@ -3,12 +3,14 @@ import {
   ArrowLeft,
   Award,
   BookMarked,
+  Check,
   CheckCircle2,
   FileText,
   Lightbulb,
   Loader2,
   MessageSquareText,
   Mic,
+  Pencil,
   RefreshCw,
   Sparkles,
   Volume2,
@@ -23,6 +25,7 @@ interface Props {
   sessionId: string;
   settings: UserSettings;
   onBack: () => void;
+  onSessionRenamed?: (sessionId: string, title: string) => Promise<void>;
   onNotesUpdated: () => void;
 }
 
@@ -30,12 +33,15 @@ export const SessionDetailPage: React.FC<Props> = ({
   sessionId,
   settings,
   onBack,
+  onSessionRenamed,
   onNotesUpdated,
 }) => {
   const [loading, setLoading] = useState(true);
   const [regenerating, setRegenerating] = useState(false);
   const [error, setError] = useState('');
   const [tab, setTab] = useState<'report' | 'transcript'>('report');
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
 
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
@@ -116,7 +122,63 @@ export const SessionDetailPage: React.FC<Props> = ({
               <ArrowLeft className="h-4 w-4" />
             </button>
             <div className="min-w-0">
-              <h2 className="truncate text-base font-bold text-stone-900">{session.title}</h2>
+              {editingTitle ? (
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    autoFocus
+                    maxLength={48}
+                    value={titleDraft}
+                    onChange={(e) => setTitleDraft(e.target.value)}
+                    onKeyDown={async (e) => {
+                      if (e.key === 'Escape') setEditingTitle(false);
+                      if (e.key === 'Enter') {
+                        const trimmed = titleDraft.trim();
+                        setEditingTitle(false);
+                        if (trimmed && trimmed !== session.title && onSessionRenamed) {
+                          await onSessionRenamed(session.id, trimmed);
+                          setSession((prev) => (prev ? { ...prev, title: trimmed } : prev));
+                        }
+                      }
+                    }}
+                    className="w-48 rounded-lg border border-indigo-400 bg-white px-2 py-0.5 text-sm font-bold text-stone-900 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const trimmed = titleDraft.trim();
+                      setEditingTitle(false);
+                      if (trimmed && trimmed !== session.title && onSessionRenamed) {
+                        await onSessionRenamed(session.id, trimmed);
+                        setSession((prev) => (prev ? { ...prev, title: trimmed } : prev));
+                      }
+                    }}
+                    className="rounded-lg bg-indigo-600 p-1 text-white hover:bg-indigo-700 cursor-pointer"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <h2 className="truncate text-base font-bold text-stone-900">{session.title}</h2>
+                  <span className="shrink-0 rounded bg-stone-900/5 px-1.5 py-0.5 font-mono text-[10px] text-stone-400">
+                    #{session.id.slice(0, 6)}
+                  </span>
+                  {onSessionRenamed && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTitleDraft(session.title);
+                        setEditingTitle(true);
+                      }}
+                      className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 cursor-pointer"
+                      title="重命名该会话"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              )}
               <p className="text-xs text-stone-500">
                 {formatRelativeTime(session.endedAt || session.startedAt)} · 共 {messages.length} 条对话 ·{' '}
                 {notes.length} 处中文卡壳

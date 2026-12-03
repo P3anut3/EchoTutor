@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Keyboard, Mic, Send, Square, X, Loader2 } from 'lucide-react';
+import { AlertTriangle, Keyboard, Mic, Send, Square, X, Loader2 } from 'lucide-react';
 import { hasBrowserSpeechRecognition, pickRecorderMimeType, stopAllAudio } from '../lib/audio';
+
+const MIC_STORAGE_KEY = 'echotutor_mic_device_id';
 
 interface Props {
   sttMode: 'local-whisper' | 'whisper-api' | 'browser';
@@ -33,8 +35,15 @@ export const VoiceDock: React.FC<Props> = ({
   const [recording, setRecording] = useState(false);
   const [seconds, setSeconds] = useState(0);
   const [level, setLevel] = useState(0);
+  const [silenceWarning, setSilenceWarning] = useState(false);
   const [micError, setMicError] = useState('');
   const [browserTranscript, setBrowserTranscript] = useState('');
+
+  const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(
+    () => localStorage.getItem(MIC_STORAGE_KEY) || ''
+  );
+  const [activeTrackLabel, setActiveTrackLabel] = useState('');
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -43,15 +52,37 @@ export const VoiceDock: React.FC<Props> = ({
   const rafRef = useRef<number | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const cancelledRef = useRef(false);
+  const peakLevelRef = useRef(0);
   const mimeRef = useRef<{ mimeType: string; ext: string }>({ mimeType: '', ext: '.webm' });
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const browserTextRef = useRef('');
 
+  async function refreshAudioDevices() {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const inputs = devices.filter((d) => d.kind === 'audioinput');
+      setAudioDevices(inputs);
+    } catch {
+      // ignore
+    }
+  }
+
   useEffect(() => {
+    void refreshAudioDevices();
+    const handler = () => void refreshAudioDevices();
+    navigator.mediaDevices?.addEventListener?.('devicechange', handler);
     return () => {
+      navigator.mediaDevices?.removeEventListener?.('devicechange', handler);
       cleanupRecordingResources();
     };
   }, []);
+
+  useEffect(() => {
+    if (recording && seconds >= 2 && peakLevelRef.current < 0.015) {
+      setSilenceWarning(true);
+    }
+  }, [recording, seconds]);
 
   function cleanupRecordingResources() {
     if (timerRef.current) {
@@ -79,10 +110,13 @@ export const VoiceDock: React.FC<Props> = ({
       recognitionRef.current = null;
     }
     setLevel(0);
+    setSilenceWarning(false);
   }
 
   async function startRecording() {
     setMicError('');
+    setSilenceWarning(false);
+    peakLevelRef.current = 0;
     stopAllAudio();
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -91,30 +125,52 @@ export const VoiceDock: React.FC<Props> = ({
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      streamRef.current = stream;
+      const audioConstraint: MediaTrackConstraints = {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        ...(selectedDeviceId ? { deviceId: { exact: selectedDeviceId } } : {}),
+      };
 
-      // Live audio level meter
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+      } catch {
+        // Fallback to default device if saved deviceId was unplugged
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+      }
+
+      streamRef.current = stream;
+      const track = stream.getAudioTracks()[0];
+      if (track) {
+        setActiveTrackLabel(track.label || '默认麦克风');
+      }
+      // Refresh device labels now that permission is granted
+      void refreshAudioDevices();
+
+      // Live audio level meter using time-domain amplitude (accurately catches digital silence!)
       try {
         const ctx = new AudioContext();
         audioCtxRef.current = ctx;
         const source = ctx.createMediaStreamSource(stream);
         const analyser = ctx.createAnalyser();
-        analyser.fftSize = 256;
+        analyser.fftSize = 1024;
         source.connect(analyser);
-        const data = new Uint8Array(analyser.frequencyBinCount);
+        const timeData = new Float32Array(analyser.fftSize);
         const tick = () => {
-          analyser.getByteFrequencyData(data);
-          let sum = 0;
-          for (let i = 0; i < data.length; i++) sum += data[i];
-          const avg = sum / data.length / 255;
-          setLevel(Math.min(1, avg * 2.4));
+          analyser.getFloatTimeDomainData(timeData);
+          let peak = 0;
+          for (let i = 0; i < timeData.length; i++) {
+            const abs = Math.abs(timeData[i]);
+            if (abs > peak) peak = abs;
+          }
+          if (peak > peakLevelRef.current) {
+            peakLevelRef.current = peak;
+            if (peak >= 0.015) setSilenceWarning(false);
+          }
+          setLevel(Math.min(1, peak * 3.5));
           rafRef.current = window.requestAnimationFrame(tick);
         };
         tick();
@@ -141,6 +197,7 @@ export const VoiceDock: React.FC<Props> = ({
 
       recorder.onstop = async () => {
         const wasCancelled = cancelledRef.current;
+        const observedPeak = peakLevelRef.current;
         const blob = new Blob(chunksRef.current, { type: picked.mimeType || 'audio/webm' });
         const capturedText = browserTextRef.current.trim();
         cleanupRecordingResources();
@@ -162,6 +219,13 @@ export const VoiceDock: React.FC<Props> = ({
           return;
         }
 
+        if (observedPeak < 0.004) {
+          setMicError(
+            `刚才的录音未检测到任何声音（当前麦克风：${activeTrackLabel || '默认'}）。请在下方下拉框切换其他麦克风设备，或检查 Windows 声音输入设置/耳机静音键。`
+          );
+          return;
+        }
+
         if (blob.size < 800) {
           setMicError('录音时间过短，请多说几个词');
           return;
@@ -169,7 +233,6 @@ export const VoiceDock: React.FC<Props> = ({
         await onSendAudio(blob, `voice${picked.ext}`);
       };
 
-      // Optional browser SpeechRecognition when sttMode === 'browser'
       if (sttMode === 'browser' && hasBrowserSpeechRecognition()) {
         const w = window as unknown as Record<string, new () => SpeechRecognitionLike>;
         const Ctor = w.SpeechRecognition || w.webkitSpeechRecognition;
@@ -189,7 +252,7 @@ export const VoiceDock: React.FC<Props> = ({
         recognitionRef.current = recog;
       }
 
-      recorder.start(250);
+      recorder.start(500);
       setRecording(true);
       setSeconds(0);
       timerRef.current = window.setInterval(() => {
@@ -229,24 +292,42 @@ export const VoiceDock: React.FC<Props> = ({
     await onSendText(trimmed);
   }
 
+  function handleMicSelect(id: string) {
+    setSelectedDeviceId(id);
+    if (id) localStorage.setItem(MIC_STORAGE_KEY, id);
+    else localStorage.removeItem(MIC_STORAGE_KEY);
+    setMicError('');
+  }
+
   const formatTimer = (s: number) => {
     const m = Math.floor(s / 60);
     const sec = s % 60;
     return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
   };
 
+  const bars = [0.25, 0.55, 0.9, 0.65, 0.35];
+
   return (
     <div className="border-t border-stone-200 bg-white/95 backdrop-blur px-4 pt-3 safe-bottom">
       {micError && (
-        <div className="mb-2.5 flex items-center justify-between gap-2 rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-700 border border-rose-200">
+        <div className="mx-auto mb-2.5 flex max-w-2xl items-center justify-between gap-2 rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-700 border border-rose-200">
           <span>{micError}</span>
           <button
             type="button"
             onClick={() => setMicError('')}
-            className="text-rose-500 hover:text-rose-700 cursor-pointer"
+            className="text-rose-500 hover:text-rose-700 cursor-pointer shrink-0"
           >
             <X className="h-3.5 w-3.5" />
           </button>
+        </div>
+      )}
+
+      {recording && silenceWarning && (
+        <div className="mx-auto mb-2.5 flex max-w-2xl items-center gap-2 rounded-xl bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800 border border-amber-200">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+          <span>
+            未检测到声音输入（{activeTrackLabel || '当前麦克风'}），请点「取消」后在下方切换其他麦克风设备或检查静音开关。
+          </span>
         </div>
       )}
 
@@ -266,7 +347,7 @@ export const VoiceDock: React.FC<Props> = ({
           )}
 
           <div className="flex w-full items-center justify-between gap-4">
-            {/* Left slot: cancel when recording, hint when idle */}
+            {/* Left slot */}
             <div className="flex w-20 justify-start">
               {recording ? (
                 <button
@@ -284,7 +365,7 @@ export const VoiceDock: React.FC<Props> = ({
               )}
             </div>
 
-            {/* Center: tactile mic / stop button */}
+            {/* Center: tactile mic / stop button + live volume bars */}
             <div className="relative flex flex-col items-center">
               {recording && (
                 <span
@@ -309,17 +390,31 @@ export const VoiceDock: React.FC<Props> = ({
                   <Mic className="h-7 w-7" />
                 )}
               </button>
-              <span className="mt-1.5 text-xs font-medium text-stone-500">
+
+              <div className="mt-1.5 flex items-center gap-2 text-xs font-medium text-stone-500">
                 {recording ? (
-                  <span className="text-rose-600 tabular-nums">
-                    录音中 {formatTimer(seconds)} · 点击发送
-                  </span>
+                  <>
+                    <span className="flex h-3.5 items-end gap-0.5" aria-label="实时音量">
+                      {bars.map((mult, idx) => (
+                        <span
+                          key={idx}
+                          className={`w-1 rounded-full transition-all duration-75 ${
+                            level > 0.03 ? 'bg-emerald-500' : 'bg-stone-300'
+                          }`}
+                          style={{ height: `${Math.max(20, Math.min(100, level * mult * 140))}%` }}
+                        />
+                      ))}
+                    </span>
+                    <span className="text-rose-600 tabular-nums">
+                      录音中 {formatTimer(seconds)} · 点击发送
+                    </span>
+                  </>
                 ) : disabled ? (
-                  '私教处理中...'
+                  <span>私教处理中...</span>
                 ) : (
-                  '点击说话'
+                  <span>点击说话</span>
                 )}
-              </span>
+              </div>
             </div>
 
             {/* Right slot: toggle to keyboard */}
@@ -335,6 +430,26 @@ export const VoiceDock: React.FC<Props> = ({
               </button>
             </div>
           </div>
+
+          {/* Microphone device picker */}
+          {audioDevices.length > 0 && (
+            <div className="mt-2 flex w-full items-center justify-center gap-1.5">
+              <span className="text-[11px] text-stone-400 shrink-0">麦克风：</span>
+              <select
+                disabled={recording}
+                value={selectedDeviceId}
+                onChange={(e) => handleMicSelect(e.target.value)}
+                className="max-w-[260px] truncate rounded-lg border border-stone-200 bg-stone-50 px-2 py-1 text-[11px] text-stone-600 focus:border-indigo-400 focus:outline-none disabled:opacity-50"
+              >
+                <option value="">系统默认麦克风</option>
+                {audioDevices.map((d, idx) => (
+                  <option key={d.deviceId || idx} value={d.deviceId}>
+                    {d.label || `麦克风设备 ${idx + 1}`}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </div>
       ) : (
         <form onSubmit={handleTextSubmit} className="mx-auto flex max-w-2xl items-center gap-2">

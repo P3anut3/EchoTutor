@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { api, getStoredToken, setStoredToken } from './lib/api';
 import { stopAllAudio } from './lib/audio';
@@ -11,6 +11,8 @@ import { HistoryPage } from './pages/HistoryPage';
 import { NotebookPage } from './pages/NotebookPage';
 import { SettingsPage } from './pages/SettingsPage';
 
+const LAST_SESSION_KEY = 'echotutor_last_active_session_id';
+
 export function App() {
   const [booting, setBooting] = useState(true);
   const [user, setUser] = useState<User | null>(null);
@@ -19,20 +21,66 @@ export function App() {
   const [tab, setTab] = useState<NavTab>('practice');
   const [viewingSessionId, setViewingSessionId] = useState<string | null>(null);
 
-  const [activeSession, setActiveSession] = useState<SessionInfo | null>(null);
-  const [activeMessages, setActiveMessages] = useState<ChatMessageItem[]>([]);
+  const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [currentSession, setCurrentSession] = useState<SessionInfo | null>(null);
+  const [currentMessages, setCurrentMessages] = useState<ChatMessageItem[]>([]);
+  const [loadingSession, setLoadingSession] = useState(false);
+  const [creatingNew, setCreatingNew] = useState(false);
   const [pendingNotesCount, setPendingNotesCount] = useState(0);
 
-  async function bootstrapSessionData() {
-    const [s, active, notes] = await Promise.all([
-      api.getSettings(),
-      api.getActiveSession(),
+  const currentSessionIdRef = useRef<string | null>(null);
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    currentSessionIdRef.current = currentSession?.id ?? null;
+  }, [currentSession?.id]);
+
+  async function loadSpecificActiveSession(sessionId: string) {
+    const seq = ++loadSeqRef.current;
+    setLoadingSession(true);
+    setCreatingNew(false);
+    try {
+      const detail = await api.getSessionDetail(sessionId);
+      if (seq !== loadSeqRef.current) return; // Ignore stale out-of-order response
+      if (detail.session.status === 'active') {
+        setCurrentSession(detail.session);
+        setCurrentMessages(detail.messages);
+        localStorage.setItem(LAST_SESSION_KEY, detail.session.id);
+      } else {
+        // Already completed on another device -> view its dedicated report!
+        setViewingSessionId(detail.session.id);
+      }
+    } finally {
+      if (seq === loadSeqRef.current) {
+        setLoadingSession(false);
+      }
+    }
+  }
+
+  async function refreshSessionsAndNotes(): Promise<SessionInfo[]> {
+    const [sessRes, notesRes] = await Promise.all([
+      api.listSessions(),
       api.listNotes({ status: 'pending' }),
     ]);
+    setSessions(sessRes.sessions);
+    setPendingNotesCount(notesRes.stats.pending);
+    return sessRes.sessions;
+  }
+
+  async function bootstrapSessionData() {
+    const [s, allSessions] = await Promise.all([api.getSettings(), refreshSessionsAndNotes()]);
     setSettings(s);
-    setActiveSession(active.session);
-    setActiveMessages(active.messages);
-    setPendingNotesCount(notes.stats.pending);
+
+    const activeList = allSessions.filter((item) => item.status === 'active');
+    if (activeList.length > 0) {
+      const savedId = localStorage.getItem(LAST_SESSION_KEY);
+      const preferred = activeList.find((item) => item.id === savedId) || activeList[0];
+      await loadSpecificActiveSession(preferred.id);
+    } else {
+      setCurrentSession(null);
+      setCurrentMessages([]);
+      setCreatingNew(true);
+    }
   }
 
   useEffect(() => {
@@ -40,8 +88,9 @@ export function App() {
       stopAllAudio();
       setUser(null);
       setSettings(null);
-      setActiveSession(null);
-      setActiveMessages([]);
+      setSessions([]);
+      setCurrentSession(null);
+      setCurrentMessages([]);
     };
     window.addEventListener('echotutor:unauthorized', onUnauthorized);
 
@@ -83,25 +132,42 @@ export function App() {
       // ignore
     }
     setStoredToken('');
+    localStorage.removeItem(LAST_SESSION_KEY);
     setUser(null);
     setSettings(null);
-    setActiveSession(null);
-    setActiveMessages([]);
+    setSessions([]);
+    setCurrentSession(null);
+    setCurrentMessages([]);
     setViewingSessionId(null);
   }
 
-  async function refreshActiveAndNotes() {
-    try {
-      const [active, notes] = await Promise.all([
-        api.getActiveSession(),
-        api.listNotes({ status: 'pending' }),
-      ]);
-      setActiveSession(active.session);
-      setActiveMessages(active.messages);
-      setPendingNotesCount(notes.stats.pending);
-    } catch {
-      // ignore
-    }
+  async function handleRenameSession(sessionId: string, title: string) {
+    const res = await api.renameSession(sessionId, title);
+    setSessions((prev) =>
+      prev.map((s) => (s.id === sessionId ? { ...s, title: res.title, updatedAt: res.updatedAt } : s))
+    );
+    setCurrentSession((prev) =>
+      prev && prev.id === sessionId ? { ...prev, title: res.title, updatedAt: res.updatedAt } : prev
+    );
+  }
+
+  function handleOpenActiveSession(sessionId: string) {
+    stopAllAudio();
+    setViewingSessionId(null);
+    setTab('practice');
+    void loadSpecificActiveSession(sessionId);
+  }
+
+  function handleStartNewView() {
+    stopAllAudio();
+    setViewingSessionId(null);
+    setTab('practice');
+    setCreatingNew(true);
+  }
+
+  function handleOpenReport(sessionId: string) {
+    stopAllAudio();
+    setViewingSessionId(sessionId);
   }
 
   if (booting) {
@@ -122,6 +188,7 @@ export function App() {
   const activeProviderLabel = `${settings.activeProvider.toUpperCase()} · ${
     settings.providers[settings.activeProvider]?.model || '未配置'
   }`;
+  const activeSessionsCount = sessions.filter((s) => s.status === 'active').length;
 
   return (
     <Layout
@@ -130,14 +197,32 @@ export function App() {
         stopAllAudio();
         setViewingSessionId(null);
         setTab(next);
-        if (next === 'practice') {
-          void refreshActiveAndNotes();
+        if (next === 'practice' || next === 'history') {
+          void refreshSessionsAndNotes().then((list) => {
+            if (next === 'practice' && !creatingNew && currentSessionIdRef.current) {
+              const stillActive = list.find(
+                (s) => s.id === currentSessionIdRef.current && s.status === 'active'
+              );
+              if (stillActive) {
+                void loadSpecificActiveSession(stillActive.id);
+              } else {
+                const nextActive = list.find((s) => s.status === 'active');
+                if (nextActive) {
+                  void loadSpecificActiveSession(nextActive.id);
+                } else {
+                  setCurrentSession(null);
+                  setCurrentMessages([]);
+                  setCreatingNew(true);
+                }
+              }
+            }
+          });
         }
       }}
       user={user}
       activeProviderLabel={activeProviderLabel}
       pendingNotesCount={pendingNotesCount}
-      hasActiveSession={Boolean(activeSession)}
+      activeSessionsCount={activeSessionsCount}
       onLogout={handleLogout}
     >
       {viewingSessionId ? (
@@ -148,52 +233,76 @@ export function App() {
             stopAllAudio();
             setViewingSessionId(null);
           }}
+          onSessionRenamed={handleRenameSession}
           onNotesUpdated={() => {
-            void refreshActiveAndNotes();
+            void refreshSessionsAndNotes();
           }}
         />
       ) : tab === 'practice' ? (
         <PracticePage
           settings={settings}
-          activeSession={activeSession}
-          activeMessages={activeMessages}
+          sessions={sessions}
+          activeSession={currentSession}
+          activeMessages={currentMessages}
+          loadingSession={loadingSession}
+          creatingNew={creatingNew}
+          onStartNewView={handleStartNewView}
+          onSelectActiveSession={handleOpenActiveSession}
+          onOpenReport={handleOpenReport}
           onSessionStarted={(session, messages) => {
-            setActiveSession(session);
-            setActiveMessages(messages);
+            setCurrentSession(session);
+            setCurrentMessages(messages);
+            setCreatingNew(false);
+            localStorage.setItem(LAST_SESSION_KEY, session.id);
+            void refreshSessionsAndNotes();
           }}
-          onMessagesAppended={(userMsg, assistantMsg, hadChineseNote) => {
-            setActiveMessages((prev) => [...prev, userMsg, assistantMsg]);
+          onMessagesAppended={(sessionId, userMsg, assistantMsg, hadChineseNote) => {
+            if (currentSessionIdRef.current === sessionId) {
+              setCurrentMessages((prev) => [...prev, userMsg, assistantMsg]);
+            }
             if (hadChineseNote) {
               setPendingNotesCount((c) => c + 1);
             }
+            void refreshSessionsAndNotes();
           }}
+          onSessionRenamed={handleRenameSession}
           onSessionCompleted={(completedId) => {
-            setActiveSession(null);
-            setActiveMessages([]);
+            if (currentSessionIdRef.current === completedId) {
+              setCurrentSession(null);
+              setCurrentMessages([]);
+              localStorage.removeItem(LAST_SESSION_KEY);
+            }
             setTab('history');
             setViewingSessionId(completedId);
-            void refreshActiveAndNotes();
+            void refreshSessionsAndNotes();
           }}
           onGoSettings={() => setTab('settings')}
         />
       ) : tab === 'history' ? (
         <HistoryPage
-          onOpenReport={(id) => setViewingSessionId(id)}
-          onResumeActive={() => {
-            setViewingSessionId(null);
-            setTab('practice');
-            void refreshActiveAndNotes();
+          sessions={sessions}
+          onRefresh={() => void refreshSessionsAndNotes()}
+          onStartNew={handleStartNewView}
+          onOpenActiveSession={handleOpenActiveSession}
+          onOpenReport={handleOpenReport}
+          onRenameSession={handleRenameSession}
+          onSessionDeleted={(deletedId) => {
+            if (currentSessionIdRef.current === deletedId) {
+              setCurrentSession(null);
+              setCurrentMessages([]);
+              setCreatingNew(true);
+            }
+            void refreshSessionsAndNotes();
           }}
-          onSessionsChanged={() => void refreshActiveAndNotes()}
         />
       ) : tab === 'notebook' ? (
         <NotebookPage
           settings={settings}
-          onOpenSession={(id) => {
-            if (activeSession?.id === id) {
-              setTab('practice');
+          onOpenSession={(id, sessionStatus) => {
+            if (sessionStatus === 'active') {
+              handleOpenActiveSession(id);
             } else {
-              setViewingSessionId(id);
+              handleOpenReport(id);
             }
           }}
           onStatsChanged={(pending) => setPendingNotesCount(pending)}
